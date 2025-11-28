@@ -266,6 +266,7 @@ type DefaultLogSpanSave struct {
 	RequestBody    bool
 	ResponseHeader bool
 	ResponseBody   bool
+	MaxBodyLogSize int64
 }
 
 func ParsingConfigCli(logger loggerInterfaces.Logger, name string, opt TracingConfigCli) Option {

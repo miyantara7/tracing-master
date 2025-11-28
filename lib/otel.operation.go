@@ -59,7 +59,13 @@ func NewOpenTelemetryOperation(env, serviceName string, ctx context.Context, opt
 		return op
 	}
 
-	pbr.Extract(ctx, propagation.HeaderCarrier{})
+	// If request exists, extract from request headers into ctx, otherwise try direct extraction
+	if request != nil {
+		pbr.Extract(ctx, propagation.HeaderCarrier(request.Header))
+	} else {
+		// best-effort: extract from context (no carrier)
+		pbr.Extract(ctx, propagation.HeaderCarrier{})
+	}
 
 	var span trace.SpanContext
 	parentId, _ := GetID(ctx)
@@ -83,19 +89,30 @@ func NewOpenTelemetryOperation(env, serviceName string, ctx context.Context, opt
 	kind := interfaces.GetInteractionKind(opts)
 	spanCtx, op.span = tracer.Start(trace.ContextWithSpanContext(ctx, span), op.name,
 		trace.WithSpanKind(kind))
+
+	// create a temporary request to inject headers and read Traceparent
 	req := &http.Request{Header: http.Header{}}
 	otelhttptrace.Inject(spanCtx, req)
 	currentId := req.Header.Get("Traceparent")
+
+	// if we have actual incoming request, copy the Traceparent to it too
+	if request != nil && len(currentId) != 0 {
+		request.Header.Set("Traceparent", currentId)
+	}
 
 	if op.option.Provider == interfaces.ProviderDatadog {
 		op.SetTagString("span.kind", interfaces.InteractionKindServerToString(kind))
 	}
 
+	// persist Traceparent into metadata (incoming)
 	mm := gUtils.ExtractIncoming(ctx)
-	mm.Set("Traceparent", currentId)
+	if len(currentId) != 0 {
+		mm.Set("Traceparent", currentId)
+	}
 	op.context = metadata.NewIncomingContext(ctx, metadata.MD(mm))
+
 	if request != nil {
-		request.Header.Set("Traceparent", currentId)
+		// set some tags using request metadata safely
 		op.SetTagString("runtime", runtime.Version())
 		reqId := mm.Get("x-request-id")
 		if len(reqId) != 0 {
@@ -117,9 +134,13 @@ func NewOpenTelemetryOperation(env, serviceName string, ctx context.Context, opt
 	}
 
 	if option.PrintOperation {
-		option.Logger.Trace("Start operation %s:%s (%s)",
-			op.span.SpanContext().TraceID().String(),
-			op.span.SpanContext().SpanID().String(), op.name)
+		if op.span != nil {
+			option.Logger.Trace("Start operation %s:%s (%s)",
+				op.span.SpanContext().TraceID().String(),
+				op.span.SpanContext().SpanID().String(), op.name)
+		} else {
+			option.Logger.Trace("Start operation (no-span) (%s)", op.name)
+		}
 	}
 
 	op.SetDefaultLogs(5)
@@ -164,74 +185,82 @@ func (c *OpenTelemetryOperation) SetLog(key string, val interface{}) {
 		return
 	}
 
-	if c.span != nil {
-		value := val
-		if v, ok := val.(string); ok {
-			var vv map[string]interface{}
-			if err := json.Unmarshal([]byte(v), &vv); err == nil {
-				value = vv
-			}
-		}
-
-		caller := loggerInterfaces.GetCaller(4)
-		if c.option.EncryptSpanLog {
-			if c.option.EncryptionProvider != nil {
-				vs, _ := json.Marshal(value)
-				if meta, val, err := c.option.EncryptionProvider.Encrypt(vs); err == nil {
-					value = "encrypted::" + meta + "::" + base64.StdEncoding.EncodeToString(val)
-				} else {
-					if c.option.Logger != nil {
-						c.option.Logger.Error("Error on encrypt span log: %s", err.Error())
-					}
-				}
-			}
-		}
-
-		if c.option.Provider != interfaces.ProviderDatadog {
-			msg := interfaces.DefaultMsgFormat{
-				File: caller.File,
-				Line: caller.Line,
-				Data: value,
-			}
-			v, _ := json.Marshal(msg)
-			if len(v) > MaxSpanSize {
-				curSize := parsing.ByteCountSI(int64(len(v)))
-				msg = interfaces.DefaultMsgFormat{
-					File: caller.File,
-					Line: caller.Line,
-					Data: fmt.Sprintf("Data to big, max size %s, current size %s", parsing.ByteCountSI(int64(MaxSpanSize)), curSize),
-				}
-				v, _ = json.Marshal(msg)
-			}
-
-			c.span.AddEvent(key,
-				trace.WithAttributes(attribute.Key("Payload").String(string(v))))
-		}
-
-		if c.option.Provider == interfaces.ProviderDatadog {
-			if c.option.Logger != nil {
-				v, _ := json.Marshal(map[string]interface{}{"data": value})
-				if len(v) > MaxSpanSize {
-					curSize := parsing.ByteCountSI(int64(len(v)))
-					v, _ = json.Marshal(map[string]interface{}{"data": fmt.Sprintf("Data to big, max size %s, current size %s", parsing.ByteCountSI(int64(MaxSpanSize)), curSize)})
-				}
-
-				c.option.Logger.SendDataDogTraceLog(&loggerInterfaces.DatadogTraceLog{
-					ServiceName: c.serviceName,
-					TraceID:     ConvertTraceIDToDatadogFormat(c.span.SpanContext().TraceID().String()),
-					SpanID:      ConvertTraceIDToDatadogFormat(c.span.SpanContext().SpanID().String()),
-					Msg:         string(v),
-					Key:         key,
-					Level:       loggerInterfaces.LogLevelDebug,
-					Env:         c.env,
-					Caller:      fmt.Sprintf("%s:%d", caller.File, caller.Line),
-					Operation:   c.name,
-				})
-			}
-		}
-
+	if c.span == nil {
+		// nothing to attach
+		return
 	}
 
+	value := val
+	if v, ok := val.(string); ok {
+		var vv map[string]interface{}
+		if err := json.Unmarshal([]byte(v), &vv); err == nil {
+			value = vv
+		}
+	}
+
+	caller := loggerInterfaces.GetCaller(4)
+	if c.option.EncryptSpanLog {
+		if c.option.EncryptionProvider != nil {
+			vs, _ := json.Marshal(value)
+			if meta, encVal, err := c.option.EncryptionProvider.Encrypt(vs); err == nil {
+				value = "encrypted::" + meta + "::" + base64.StdEncoding.EncodeToString(encVal)
+			} else {
+				if c.option.Logger != nil {
+					c.option.Logger.Error("Error on encrypt span log: %s", err.Error())
+				}
+			}
+		}
+	}
+
+	// Non-Datadog provider -> span event
+	if c.option.Provider != interfaces.ProviderDatadog {
+		msg := interfaces.DefaultMsgFormat{
+			File: caller.File,
+			Line: caller.Line,
+			Data: value,
+		}
+		vb, _ := json.Marshal(msg)
+		if len(vb) > MaxSpanSize {
+			curSize := parsing.ByteCountSI(int64(len(vb)))
+			msg = interfaces.DefaultMsgFormat{
+				File: caller.File,
+				Line: caller.Line,
+				Data: fmt.Sprintf("Data too big, max size %s, current size %s", parsing.ByteCountSI(int64(MaxSpanSize)), curSize),
+			}
+			vb, _ = json.Marshal(msg)
+		}
+
+		c.span.AddEvent(key,
+			trace.WithAttributes(attribute.Key("Payload").String(string(vb))))
+		return
+	}
+
+	// Datadog provider -> send via Logger's SendDataDogTraceLog (if logger exists)
+	if c.option.Provider == interfaces.ProviderDatadog && c.option.Logger != nil {
+		v, _ := json.Marshal(map[string]interface{}{"data": value})
+		if len(v) > MaxSpanSize {
+			curSize := parsing.ByteCountSI(int64(len(v)))
+			v, _ = json.Marshal(map[string]interface{}{"data": fmt.Sprintf("Data too big, max size %s, current size %s", parsing.ByteCountSI(int64(MaxSpanSize)), curSize)})
+		}
+
+		// safe extraction of traceid/spanid with fallback empty string
+		traceHex := c.span.SpanContext().TraceID().String()
+		spanHex := c.span.SpanContext().SpanID().String()
+		traceDD := ConvertTraceIDToDatadogFormat(traceHex)
+		spanDD := ConvertTraceIDToDatadogFormat(spanHex) // SpanID->16hex -> convert is OK
+
+		c.option.Logger.SendDataDogTraceLog(&loggerInterfaces.DatadogTraceLog{
+			ServiceName: c.serviceName,
+			TraceID:     traceDD,
+			SpanID:      spanDD,
+			Msg:         string(v),
+			Key:         key,
+			Level:       loggerInterfaces.LogLevelDebug,
+			Env:         c.env,
+			Caller:      fmt.Sprintf("%s:%d", caller.File, caller.Line),
+			Operation:   c.name,
+		})
+	}
 }
 
 func (c *OpenTelemetryOperation) OutgoingContext() context.Context {
@@ -255,46 +284,53 @@ func (c *OpenTelemetryOperation) Fatal() {
 }
 
 func (c *OpenTelemetryOperation) Error(err error) {
-	if c.span != nil {
-		if err != nil {
-			caller := loggerInterfaces.GetCaller(3)
-			msg := interfaces.DefaultMsgFormat{
-				File: caller.File,
-				Line: caller.Line,
-				Data: err.Error(),
-			}
+	if c.span == nil {
+		return
+	}
+	if err == nil {
+		return
+	}
 
-			level := loggerInterfaces.LogLevelError
-			if c.fatalError {
-				level = loggerInterfaces.LogLevelFatal
-			}
+	caller := loggerInterfaces.GetCaller(3)
+	msg := interfaces.DefaultMsgFormat{
+		File: caller.File,
+		Line: caller.Line,
+		Data: err.Error(),
+	}
 
-			if c.option.Provider != interfaces.ProviderDatadog {
-				jj, _ := json.Marshal(msg)
-				c.span.SetStatus(codes.Error, string(jj))
-			}
+	level := loggerInterfaces.LogLevelError
+	if c.fatalError {
+		level = loggerInterfaces.LogLevelFatal
+	}
 
-			if c.option.Provider == interfaces.ProviderDatadog {
-				c.span.SetStatus(codes.Error, err.Error())
-				if c.option.Logger != nil {
-					v, _ := json.Marshal(map[string]interface{}{"data": err.Error()})
-					c.option.Logger.SendDataDogTraceLog(&loggerInterfaces.DatadogTraceLog{
-						ServiceName: c.serviceName,
-						TraceID:     ConvertTraceIDToDatadogFormat(c.span.SpanContext().TraceID().String()),
-						SpanID:      ConvertTraceIDToDatadogFormat(c.span.SpanContext().SpanID().String()),
-						Msg:         string(v),
-						Key:         "Error",
-						Level:       level,
-						Env:         c.env,
-						Caller:      fmt.Sprintf("%s:%d", caller.File, caller.Line),
-						Operation:   c.name,
-					})
-				}
-			}
+	if c.option.Provider != interfaces.ProviderDatadog {
+		jj, _ := json.Marshal(msg)
+		c.span.SetStatus(codes.Error, string(jj))
+	}
 
-			c.haveError = true
+	if c.option.Provider == interfaces.ProviderDatadog {
+		c.span.SetStatus(codes.Error, err.Error())
+		if c.option.Logger != nil {
+			v, _ := json.Marshal(map[string]interface{}{"data": err.Error()})
+			// safe trace/span conversion
+			traceDD := ConvertTraceIDToDatadogFormat(c.span.SpanContext().TraceID().String())
+			spanDD := ConvertTraceIDToDatadogFormat(c.span.SpanContext().SpanID().String())
+
+			c.option.Logger.SendDataDogTraceLog(&loggerInterfaces.DatadogTraceLog{
+				ServiceName: c.serviceName,
+				TraceID:     traceDD,
+				SpanID:      spanDD,
+				Msg:         string(v),
+				Key:         "Error",
+				Level:       level,
+				Env:         c.env,
+				Caller:      fmt.Sprintf("%s:%d", caller.File, caller.Line),
+				Operation:   c.name,
+			})
 		}
 	}
+
+	c.haveError = true
 }
 
 func (c *OpenTelemetryOperation) StatusOK(des string) {
@@ -313,20 +349,21 @@ func (c *OpenTelemetryOperation) Finish() {
 		if c.option.Provider == interfaces.ProviderDatadog {
 			statusCode := c.request.Header.Get("Status-Code")
 			if len(statusCode) != 0 {
-				value, err := strconv.Atoi(statusCode)
-				if err == nil {
-					c.span.SetAttributes(attribute.Key("http.status_code").Int(value))
+				if value, err := strconv.Atoi(statusCode); err == nil {
+					if c.span != nil {
+						c.span.SetAttributes(attribute.Key("http.status_code").Int(value))
+					}
 				}
-
 			}
 			rName := c.request.Header.Get("x-router-name")
 			if len(rName) != 0 {
-				c.span.SetAttributes(attribute.Key("http.route").String(rName))
-				if gUtils.IsGrpcRequest(c.request) {
-					c.span.SetAttributes(attribute.Key("grpc.method").String(rName))
+				if c.span != nil {
+					c.span.SetAttributes(attribute.Key("http.route").String(rName))
+					if gUtils.IsGrpcRequest(c.request) {
+						c.span.SetAttributes(attribute.Key("grpc.method").String(rName))
+					}
 				}
 			}
-
 		}
 	}
 
@@ -342,22 +379,26 @@ func (c *OpenTelemetryOperation) Finish() {
 		}
 	}
 
-	if c.isSaving {
-		if c.span != nil {
-			c.storage.Delete(c.span.SpanContext().TraceID().String())
-			c.storage.Delete(c.span.SpanContext().SpanID().String())
-		}
+	if c.isSaving && c.span != nil {
+		c.storage.Delete(c.span.SpanContext().TraceID().String())
+		c.storage.Delete(c.span.SpanContext().SpanID().String())
 	}
-
 }
 
 func (c *OpenTelemetryOperation) Save(request *http.Request) {
 	if !c.option.IsValid(c.contentType) {
 		return
 	}
+
+	if c.span == nil {
+		return
+	}
+
 	id := c.span.SpanContext().TraceID().String()
 	c.isSaving = true
-	request.Header.Set("Trace-Id", id)
-	c.request = request
+	if request != nil {
+		request.Header.Set("Trace-Id", id)
+		c.request = request
+	}
 	c.storage.Store(id, c)
 }
