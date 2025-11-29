@@ -6,14 +6,17 @@ import (
 	"io/ioutil"
 	"net/http"
 	"strings"
-
-	grpcUtil "github.com/miyantara7/utils-master/grpc"
-
-	"github.com/miyantara7/tracing-master/interfaces"
+	"time"
 
 	"google.golang.org/grpc/metadata"
+
+	loggerInterfaces "github.com/miyantara7/logger-master/interfaces"
+	loggerLib "github.com/miyantara7/logger-master/lib"
+	"github.com/miyantara7/tracing-master/interfaces"
+	grpcUtil "github.com/miyantara7/utils-master/grpc"
 )
 
+// HttpRequestInterceptor sekarang juga menulis ACCESS log via loggerLib.AccessLogStructured
 type HttpRequestInterceptor struct {
 	core          http.RoundTripper
 	tr            interfaces.Tracing
@@ -24,15 +27,9 @@ func NewHttpRequestInterceptor(tr interfaces.Tracing, core http.RoundTripper, lo
 	return HttpRequestInterceptor{core: core, tr: tr, logSaveConfig: logSaveConfig}
 }
 
-// RoundTrip -
-// Inject log request and response data only accept json format
-// Another format will be ignored
-// Only POST, PUT, PATCH method will be logged for request
 func (c HttpRequestInterceptor) RoundTrip(r *http.Request) (*http.Response, error) {
-	// ensure body closure at end of this invocation only for local copies
-	defer func() {
-		// do not close original r.Body here; it will be closed by the transport
-	}()
+	// start timer for latency measurement
+	start := time.Now()
 
 	parentCtx := r.Context()
 
@@ -70,22 +67,38 @@ func (c HttpRequestInterceptor) RoundTrip(r *http.Request) (*http.Response, erro
 		}
 	}
 
-	// --- REQUEST BODY LOGGING (limited) ---
+	// Optional: log outgoing request as ACCESS_LOG (before sending) if configured
+	if c.logSaveConfig.LogRequest {
+		reqForLog := r.WithContext(parentCtx)
+
+		// Build extra metadata for AccessLogStructured
+		extra := map[string]any{
+			"component": "http-client",
+		}
+
+		// call AccessLogStructured (bytes_in/out unknown here -> 0, latency 0)
+		loggerLib.AccessLogStructured(reqForLog.Context(), loggerInterfaces.LogLevelInfo,
+			0, 0,
+			reqForLog.Host, 0,
+			reqForLog.Method, "", reqForLog.URL.Path, reqForLog.Proto,
+			reqForLog.Referer(), reqForLog.RemoteAddr, 0, reqForLog.UserAgent(),
+			extra,
+		)
+	}
+
 	if c.logSaveConfig.RequestBody {
 		if strings.Contains(r.Header.Get("Content-Type"), "application/json") {
 			if r.Body != nil && c.tr != nil && trs != nil {
 				switch r.Method {
 				case http.MethodPost, http.MethodPut, http.MethodPatch:
-					// read limited
+
 					maxSize := int64(c.logSaveConfig.MaxBodyLogSize)
 					if maxSize == 0 {
-						maxSize = 1 << 20 // default 1MB
+						maxSize = 1 << 20
 					}
 					b, truncated, newBody, err := ReadLimited(r.Body, maxSize)
 					if err == nil {
-						// restore body for actual transport
 						r.Body = newBody
-						// build data with trace id
 						traceID := c.tr.GetFormattedTraceID(trs.OutgoingContext())
 						payload := map[string]any{
 							"trace_id":  traceID,
@@ -94,9 +107,6 @@ func (c HttpRequestInterceptor) RoundTrip(r *http.Request) (*http.Response, erro
 						}
 						trs.SetLog("Request Data", payload)
 					} else {
-						// if read fails, set body back (try best-effort)
-						// we will not log body if error
-						// recreate empty body so transport not see EOF
 						r.Body = io.NopCloser(bytes.NewReader(nil))
 					}
 				}
@@ -106,23 +116,101 @@ func (c HttpRequestInterceptor) RoundTrip(r *http.Request) (*http.Response, erro
 
 	newReq := r.WithContext(parentCtx)
 
-	// save request header
 	if c.logSaveConfig.RequestHeader {
 		if c.tr != nil && trs != nil {
 			meta := grpcUtil.ExtractIncoming(grpcUtil.NewContextFromRequest(newReq))
-			// include trace id in header log as well
 			traceID := c.tr.GetFormattedTraceID(trs.OutgoingContext())
 			headerPayload := map[string]any{
 				"trace_id":   traceID,
-				"headers":    meta.ToJSONString(), // hypothetical; if ToJSONString only, keep as string
+				"headers":    meta.ToJSONString(),
 				"header_str": meta.ToJSONString(),
 			}
 			trs.SetLog("Request Header", headerPayload)
 		}
 	}
 
-	// Execute request
+	// before executing request (after creating trs and parentCtx)
+	var reqBody any
+	var reqHeader any
+	var bytesIn int64 = 0
+	var bytesOut int64 = 0
+
+	if c.logSaveConfig.RequestBody && r.Body != nil {
+		maxSize := int64(c.logSaveConfig.MaxBodyLogSize)
+		if maxSize == 0 {
+			maxSize = 1 << 20
+		}
+		b, truncated, newBody, err := ReadLimited(r.Body, maxSize)
+		if err == nil {
+			r.Body = newBody
+			reqBody = map[string]any{"data": string(b), "truncated": truncated}
+			bytesIn = int64(len(b))
+		} else {
+			reqBody = nil
+		}
+	}
+
+	if c.logSaveConfig.RequestHeader {
+		meta := grpcUtil.ExtractIncoming(grpcUtil.NewContextFromRequest(r))
+		reqHeader = meta.ToJSONString() // if you have ToMap(); else use ToJSONString()
+	}
+
+	// perform request
 	res, err := c.core.RoundTrip(newReq)
+	elapsed := time.Since(start)
+
+	// after response: prepare resp body/header
+	var respBody any
+	var respHeader any
+	if err == nil && res != nil && c.logSaveConfig.ResponseBody && res.Body != nil {
+		maxSize := int64(c.logSaveConfig.MaxBodyLogSize)
+		if maxSize == 0 {
+			maxSize = 1 << 20
+		}
+		b, truncated, newBody, rerr := ReadLimited(res.Body, maxSize)
+		if rerr == nil {
+			res.Body = newBody
+			respBody = map[string]any{"data": string(b), "truncated": truncated}
+			bytesOut = int64(len(b))
+		} else {
+			respBody = nil
+		}
+	}
+	if res != nil && c.logSaveConfig.ResponseHeader {
+		respHeader = res.Header
+	}
+
+	// Now emit ServiceToServiceLog once (entity) with both request & response
+	traceCtx := parentCtx
+	if trs != nil {
+		traceCtx = trs.OutgoingContext()
+	}
+	extra := map[string]any{
+		"http.status": func() int {
+			if res != nil {
+				return res.StatusCode
+			}
+			return 0
+		}(),
+		"latency_ms": elapsed.Milliseconds(),
+	}
+	if reqBody != nil {
+		extra["request.body"] = reqBody
+	}
+	if reqHeader != nil {
+		extra["request.header"] = reqHeader
+	}
+	if respBody != nil {
+		extra["response.body"] = respBody
+	}
+	if respHeader != nil {
+		extra["response.header"] = respHeader
+	}
+
+	// Ensure log_type at root - ServiceToServiceLog will set it.
+	loggerLib.ServiceToServiceLog(traceCtx, r.Host, r.URL.Path, r.Method, reqBody, reqHeader, respBody, respHeader, loggerInterfaces.LogLevelInfo, extra)
+	latency := time.Since(start).Milliseconds()
+
 	if err != nil && trs != nil {
 		trs.Error(err)
 	}
@@ -177,6 +265,57 @@ func (c HttpRequestInterceptor) RoundTrip(r *http.Request) (*http.Response, erro
 		} else {
 			trs.SetTagInt("http.status_code", res.StatusCode)
 		}
+	}
+
+	// If configured, write ACCESS log via global/package logger helper
+	if c.logSaveConfig.EnableAccessLog {
+		// Build minimal response for AccessLog (if nil)
+		var respForLog *http.Response
+		status := http.StatusServiceUnavailable
+		if res != nil {
+			status = res.StatusCode
+			respForLog = &http.Response{
+				StatusCode: res.StatusCode,
+				Header:     res.Header,
+			}
+		} else {
+			respForLog = &http.Response{
+				StatusCode: status,
+				Header:     http.Header{},
+			}
+		}
+
+		// build extra metadata
+		extraMeta := map[string]any{
+			"component": "http-client",
+		}
+		// include error message when present
+		if err != nil {
+			extraMeta["error"] = err.Error()
+		}
+
+		// determine bytes_in/out (if not computed earlier)
+		if bytesIn == 0 {
+			if reqBodyMap, ok := reqBody.(map[string]any); ok {
+				if d, ok2 := reqBodyMap["data"].(string); ok2 {
+					bytesIn = int64(len(d))
+				}
+			}
+		}
+		if bytesOut == 0 {
+			if respBodyMap, ok := respBody.(map[string]any); ok {
+				if d, ok2 := respBodyMap["data"].(string); ok2 {
+					bytesOut = int64(len(d))
+				}
+			}
+		}
+
+		// Use traceCtx (trs.OutgoingContext if available) for trace propagation
+		loggerLib.AccessLogStructured(traceCtx, loggerInterfaces.LogLevelInfo,
+			bytesIn, bytesOut,
+			r.Host, latency,
+			r.Method, "", r.URL.Path, r.Proto,
+			r.Referer(), r.RemoteAddr, respForLog.StatusCode, r.UserAgent(), extraMeta)
 	}
 
 	return res, err

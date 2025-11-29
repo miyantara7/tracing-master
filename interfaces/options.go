@@ -262,11 +262,13 @@ func GetProviderFromString(pr string) Provider {
 }
 
 type DefaultLogSpanSave struct {
-	RequestHeader  bool
-	RequestBody    bool
-	ResponseHeader bool
-	ResponseBody   bool
-	MaxBodyLogSize int64
+	RequestHeader   bool
+	RequestBody     bool
+	ResponseHeader  bool
+	ResponseBody    bool
+	MaxBodyLogSize  int64
+	EnableAccessLog bool
+	LogRequest      bool
 }
 
 func ParsingConfigCli(logger loggerInterfaces.Logger, name string, opt TracingConfigCli) Option {

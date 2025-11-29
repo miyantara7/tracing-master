@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 
 	loggerInterfaces "github.com/miyantara7/logger-master/interfaces"
@@ -90,7 +91,7 @@ func (c *Jaeger) Setup() (err error) {
 
 	res, err := resource.New(context.Background(),
 		resource.WithFromEnv(),
-		//resource.WithProcess(),
+		resource.WithProcess(),
 		resource.WithTelemetrySDK(),
 		resource.WithHost(),
 		resource.WithAttributes(semConv.ServiceNameKey.String(c.serviceName),
@@ -111,7 +112,16 @@ func (c *Jaeger) Setup() (err error) {
 	otel.SetTracerProvider(c.provider)
 	c.pbr = propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{})
 	otel.SetTextMapPropagator(c.pbr)
-	c.tracer = struct{ trace.Tracer }{otel.Tracer(c.serviceName)}
+
+	tracerName := c.serviceName
+	if tracerName == "" {
+		if proc := os.Args[0]; proc != "" {
+			tracerName = filepath.Base(proc)
+		} else {
+			tracerName = "unknown-service"
+		}
+	}
+	c.tracer = otel.Tracer(tracerName)
 
 	return err
 }
@@ -147,7 +157,7 @@ func (c *Jaeger) GetFormattedTraceID(ctx context.Context) (id string) {
 	newCtx := c.pbr.Extract(ctx, propagation.HeaderCarrier{})
 	parentId, _ := GetID(newCtx)
 	lns := strings.Split(parentId, "-")
-	if len(lns) != 0 {
+	if len(lns) > 1 {
 		traceId := lns[1]
 		if trId, err := trace.TraceIDFromHex(traceId); err == nil {
 			return trId.String()
